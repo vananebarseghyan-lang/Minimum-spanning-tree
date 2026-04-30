@@ -1,0 +1,566 @@
+"""
+Kruskal's Algorithm - Interactive Grid Visualizer
+=================================================
+
+A two-panel Tkinter program for the diploma thesis "Study and software
+implementation of algorithms for finding the shortest spanning tree in
+a graph with weighted edges".
+"""
+
+import os
+import random
+import tkinter as tk
+from tkinter import ttk, messagebox
+from typing import Dict, List, Tuple
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+
+class DisjointSetUnion:
+    """Union-Find with path compression and union by rank."""
+
+    def __init__(self, items):
+        self.parent = {x: x for x in items}
+        self.rank = {x: 0 for x in items}
+
+    def find(self, v):
+        root = v
+        while self.parent[root] != root:
+            root = self.parent[root]
+        while self.parent[v] != root:
+            nxt = self.parent[v]
+            self.parent[v] = root
+            v = nxt
+        return root
+
+    def union(self, u, v) -> bool:
+        ru, rv = self.find(u), self.find(v)
+        if ru == rv:
+            return False
+        if self.rank[ru] < self.rank[rv]:
+            ru, rv = rv, ru
+        self.parent[rv] = ru
+        if self.rank[ru] == self.rank[rv]:
+            self.rank[ru] += 1
+        return True
+
+
+class KruskalGridApp:
+    VERTEX_RADIUS = 9
+    PADDING = 35
+    CANVAS_WIDTH = 480
+    CANVAS_HEIGHT = 480
+
+    VERTEX_FILL = "#1e5fbf"
+    EDGE_COLOR = "#2a2a2a"
+    WEIGHT_COLOR = "#cc2a2a"
+
+    MST_VERTEX_FILL = "#2a8e3f"
+    MST_EDGE_COLOR = "#2a8e3f"
+    INACTIVE_VERTEX = "#cccccc"
+
+    CONSIDER_COLOR = "#ff8c00"
+    REJECTED_COLOR = "#cc2a2a"
+
+    SNAPSHOT_DIR = "snapshots"
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Kruskal Grid Visualizer")
+
+        self.rows_var = tk.IntVar(value=5)
+        self.cols_var = tk.IntVar(value=5)
+        self.min_w_var = tk.IntVar(value=1)
+        self.max_w_var = tk.IntVar(value=20)
+        self.show_mst_weights = tk.BooleanVar(value=False)
+
+        self.vertices: Dict[int, Tuple[float, float]] = {}
+        self.edges: List[Dict] = []
+
+        self.algorithm_running = False
+        self.sorted_edges_idx: List[int] = []
+        self.algorithm_step = 0
+        self.dsu: DisjointSetUnion = None
+        self.mst_weight = 0
+        self.snapshot_counter = 0
+
+        self._build_ui()
+        self.create_grid()
+
+    def _build_ui(self):
+        top = ttk.Frame(self.root, padding=6)
+        top.pack(side=tk.TOP, fill=tk.X)
+
+        ttk.Label(top, text="Rows:").pack(side=tk.LEFT)
+        ttk.Spinbox(top, from_=2, to=20, width=4,
+                    textvariable=self.rows_var).pack(side=tk.LEFT, padx=2)
+
+        ttk.Label(top, text="Columns:").pack(side=tk.LEFT, padx=(8, 0))
+        ttk.Spinbox(top, from_=2, to=20, width=4,
+                    textvariable=self.cols_var).pack(side=tk.LEFT, padx=2)
+
+        ttk.Label(top, text="Weight range:").pack(side=tk.LEFT, padx=(12, 0))
+        ttk.Spinbox(top, from_=1, to=999, width=4,
+                    textvariable=self.min_w_var).pack(side=tk.LEFT, padx=2)
+        ttk.Label(top, text="to").pack(side=tk.LEFT)
+        ttk.Spinbox(top, from_=1, to=999, width=4,
+                    textvariable=self.max_w_var).pack(side=tk.LEFT, padx=2)
+
+        ttk.Separator(top, orient="vertical").pack(
+            side=tk.LEFT, fill=tk.Y, padx=10)
+
+        ttk.Button(top, text="Create Grid",
+                   command=self.create_grid).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Run Kruskal",
+                   command=self.run_full).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Next Step",
+                   command=self.next_step).pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Reset",
+                   command=self.reset_algorithm).pack(side=tk.LEFT, padx=2)
+
+        ttk.Separator(top, orient="vertical").pack(
+            side=tk.LEFT, fill=tk.Y, padx=10)
+
+        self.weights_btn = ttk.Button(
+            top, text="Show MST Weights",
+            command=self.toggle_mst_weights
+        )
+        self.weights_btn.pack(side=tk.LEFT, padx=2)
+        ttk.Button(top, text="Save snapshot",
+                   command=self.save_snapshot).pack(side=tk.LEFT, padx=2)
+
+        self.status_var = tk.StringVar(
+            value="Choose grid size and press 'Create Grid'."
+        )
+        ttk.Label(self.root, textvariable=self.status_var,
+                  anchor="w", padding=4, relief="sunken"
+                  ).pack(side=tk.BOTTOM, fill=tk.X)
+
+        body = ttk.Frame(self.root)
+        body.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+
+        left_frame = ttk.LabelFrame(body, text="Original graph")
+        left_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
+        self.left_canvas = tk.Canvas(
+            left_frame, width=self.CANVAS_WIDTH, height=self.CANVAS_HEIGHT,
+            bg="white", highlightthickness=0
+        )
+        self.left_canvas.pack(fill=tk.BOTH, expand=True)
+
+        right_frame = ttk.LabelFrame(body, text="Minimum Spanning Tree")
+        right_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=2)
+        self.right_canvas = tk.Canvas(
+            right_frame, width=self.CANVAS_WIDTH, height=self.CANVAS_HEIGHT,
+            bg="white", highlightthickness=0
+        )
+        self.right_canvas.pack(fill=tk.BOTH, expand=True)
+
+    def create_grid(self):
+        rows = max(2, self.rows_var.get())
+        cols = max(2, self.cols_var.get())
+        min_w = max(1, self.min_w_var.get())
+        max_w = max(min_w, self.max_w_var.get())
+
+        self.vertices.clear()
+        self.edges.clear()
+        self.algorithm_running = False
+        self.algorithm_step = 0
+        self.mst_weight = 0
+        self.snapshot_counter = 0
+
+        cell_w = (self.CANVAS_WIDTH - 2 * self.PADDING) / max(1, cols - 1)
+        cell_h = (self.CANVAS_HEIGHT - 2 * self.PADDING) / max(1, rows - 1)
+
+        for r in range(rows):
+            for c in range(cols):
+                idx = r * cols + c
+                x = self.PADDING + c * cell_w
+                y = self.PADDING + r * cell_h
+                self.vertices[idx] = (x, y)
+
+        for r in range(rows):
+            for c in range(cols):
+                u = r * cols + c
+                if c + 1 < cols:
+                    v = r * cols + (c + 1)
+                    self.edges.append({
+                        "u": u, "v": v,
+                        "w": random.randint(min_w, max_w),
+                        "status": "default",
+                    })
+                if r + 1 < rows:
+                    v = (r + 1) * cols + c
+                    self.edges.append({
+                        "u": u, "v": v,
+                        "w": random.randint(min_w, max_w),
+                        "status": "default",
+                    })
+
+        self._redraw_left()
+        self._redraw_right()
+        self.status_var.set(
+            f"Grid {rows}×{cols} generated: "
+            f"{len(self.vertices)} vertices, {len(self.edges)} edges. "
+            "Press 'Run Kruskal' or 'Next Step'."
+        )
+
+    def _redraw_left(self):
+        self.left_canvas.delete("all")
+
+        for e in self.edges:
+            x1, y1 = self.vertices[e["u"]]
+            x2, y2 = self.vertices[e["v"]]
+            color, width, dash = self._edge_style(e["status"])
+            self.left_canvas.create_line(
+                x1, y1, x2, y2, fill=color, width=width, dash=dash
+            )
+
+        for e in self.edges:
+            x1, y1 = self.vertices[e["u"]]
+            x2, y2 = self.vertices[e["v"]]
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+            if abs(x2 - x1) > abs(y2 - y1):
+                lx, ly = mx, my - 9
+            else:
+                lx, ly = mx + 11, my
+            self.left_canvas.create_text(
+                lx, ly, text=str(e["w"]),
+                font=("Helvetica", 9, "bold"),
+                fill=self.WEIGHT_COLOR,
+            )
+
+        r = self.VERTEX_RADIUS
+        for idx, (x, y) in self.vertices.items():
+            self.left_canvas.create_oval(
+                x - r, y - r, x + r, y + r,
+                fill=self.VERTEX_FILL, outline=""
+            )
+
+    def _redraw_right(self):
+        self.right_canvas.delete("all")
+
+        for e in self.edges:
+            if e["status"] == "accepted":
+                x1, y1 = self.vertices[e["u"]]
+                x2, y2 = self.vertices[e["v"]]
+                self.right_canvas.create_line(
+                    x1, y1, x2, y2,
+                    fill=self.MST_EDGE_COLOR, width=3
+                )
+
+        if self.show_mst_weights.get():
+            for e in self.edges:
+                if e["status"] != "accepted":
+                    continue
+                x1, y1 = self.vertices[e["u"]]
+                x2, y2 = self.vertices[e["v"]]
+                mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+                if abs(x2 - x1) > abs(y2 - y1):
+                    lx, ly = mx, my - 9
+                else:
+                    lx, ly = mx + 11, my
+                self.right_canvas.create_text(
+                    lx, ly, text=str(e["w"]),
+                    font=("Helvetica", 9, "bold"),
+                    fill=self.MST_EDGE_COLOR,
+                )
+
+        connected = set()
+        for e in self.edges:
+            if e["status"] == "accepted":
+                connected.add(e["u"])
+                connected.add(e["v"])
+
+        r = self.VERTEX_RADIUS
+        for idx, (x, y) in self.vertices.items():
+            color = self.MST_VERTEX_FILL if idx in connected \
+                else self.INACTIVE_VERTEX
+            self.right_canvas.create_oval(
+                x - r, y - r, x + r, y + r, fill=color, outline=""
+            )
+
+        self.right_canvas.create_text(
+            self.CANVAS_WIDTH / 2, self.CANVAS_HEIGHT - 14,
+            text=f"Total MST Weight: {self.mst_weight}",
+            font=("Helvetica", 12, "bold"),
+            fill="#1a1a1a",
+        )
+
+    def _edge_style(self, status: str):
+        if status == "consider":
+            return self.CONSIDER_COLOR, 2.5, ()
+        if status == "accepted":
+            return self.MST_EDGE_COLOR, 2.5, ()
+        if status == "rejected":
+            return self.REJECTED_COLOR, 1.5, (4, 3)
+        return self.EDGE_COLOR, 1.5, ()
+
+    def run_full(self):
+        if not self.edges:
+            messagebox.showinfo("Empty", "Create a grid first.")
+            return
+
+        for e in self.edges:
+            e["status"] = "default"
+
+        self.dsu = DisjointSetUnion(self.vertices.keys())
+        self.sorted_edges_idx = sorted(
+            range(len(self.edges)), key=lambda i: self.edges[i]["w"]
+        )
+        self.mst_weight = 0
+        target = len(self.vertices) - 1
+        accepted = 0
+
+        for idx in self.sorted_edges_idx:
+            e = self.edges[idx]
+            if self.dsu.union(e["u"], e["v"]):
+                e["status"] = "accepted"
+                self.mst_weight += e["w"]
+                accepted += 1
+                if accepted == target:
+                    break
+            else:
+                e["status"] = "rejected"
+
+        self.algorithm_running = False
+        self.algorithm_step = len(self.sorted_edges_idx)
+        self._redraw_left()
+        self._redraw_right()
+        self.status_var.set(
+            f"Kruskal complete.  MST has {accepted} edges, "
+            f"total weight = {self.mst_weight}."
+        )
+
+    def next_step(self):
+        if not self.edges:
+            messagebox.showinfo("Empty", "Create a grid first.")
+            return
+
+        if not self.algorithm_running:
+            for e in self.edges:
+                e["status"] = "default"
+            self.dsu = DisjointSetUnion(self.vertices.keys())
+            self.sorted_edges_idx = sorted(
+                range(len(self.edges)), key=lambda i: self.edges[i]["w"]
+            )
+            self.algorithm_step = 0
+            self.mst_weight = 0
+            self.algorithm_running = True
+            self._redraw_left()
+            self._redraw_right()
+            self.status_var.set(
+                "Kruskal started.  Edges sorted by weight; "
+                "press 'Next Step' to inspect them."
+            )
+            return
+
+        for e in self.edges:
+            if e["status"] == "consider":
+                e["status"] = "default"
+
+        target = len(self.vertices) - 1
+        accepted = sum(1 for e in self.edges if e["status"] == "accepted")
+        if (accepted >= target
+                or self.algorithm_step >= len(self.sorted_edges_idx)):
+            self.algorithm_running = False
+            self._redraw_left()
+            self._redraw_right()
+            self.status_var.set(
+                f"Kruskal finished.  MST weight = {self.mst_weight}."
+            )
+            return
+
+        idx = self.sorted_edges_idx[self.algorithm_step]
+        e = self.edges[idx]
+        self.algorithm_step += 1
+
+        if self.dsu.union(e["u"], e["v"]):
+            e["status"] = "accepted"
+            self.mst_weight += e["w"]
+            msg = (
+                f"Step {self.algorithm_step}: "
+                f"edge {e['u']}-{e['v']} (w={e['w']}) ADDED.  "
+                f"MST weight = {self.mst_weight}."
+            )
+        else:
+            e["status"] = "rejected"
+            msg = (
+                f"Step {self.algorithm_step}: "
+                f"edge {e['u']}-{e['v']} (w={e['w']}) REJECTED — cycle."
+            )
+
+        self._redraw_left()
+        self._redraw_right()
+        self.status_var.set(msg)
+
+        accepted = sum(1 for e in self.edges if e["status"] == "accepted")
+        if accepted >= target:
+            self.algorithm_running = False
+            self.status_var.set(
+                f"Kruskal complete.  MST weight = {self.mst_weight}."
+            )
+
+    def reset_algorithm(self):
+        self.algorithm_running = False
+        self.algorithm_step = 0
+        self.mst_weight = 0
+        for e in self.edges:
+            e["status"] = "default"
+        self._redraw_left()
+        self._redraw_right()
+        self.status_var.set("Algorithm reset; the same graph is kept.")
+
+    def toggle_mst_weights(self):
+        self.show_mst_weights.set(not self.show_mst_weights.get())
+        if self.show_mst_weights.get():
+            self.weights_btn.configure(text="Hide MST Weights")
+        else:
+            self.weights_btn.configure(text="Show MST Weights")
+        self._redraw_right()
+
+    def save_snapshot(self):
+        if not PIL_AVAILABLE:
+            messagebox.showwarning(
+                "Pillow not installed",
+                "PNG export needs Pillow.  Install it with:\n\n"
+                "    pip install pillow"
+            )
+            return
+
+        os.makedirs(self.SNAPSHOT_DIR, exist_ok=True)
+        filename = os.path.join(
+            self.SNAPSHOT_DIR, f"step_{self.snapshot_counter:02d}.png"
+        )
+        self.snapshot_counter += 1
+
+        gap = 30
+        img_w = self.CANVAS_WIDTH * 2 + gap
+        img_h = self.CANVAS_HEIGHT
+        img = Image.new("RGB", (img_w, img_h), "white")
+        draw = ImageDraw.Draw(img)
+
+        try:
+            font_w = ImageFont.truetype("DejaVuSans-Bold.ttf", 11)
+            font_t = ImageFont.truetype("DejaVuSans-Bold.ttf", 14)
+        except OSError:
+            font_w = ImageFont.load_default()
+            font_t = ImageFont.load_default()
+
+        for e in self.edges:
+            x1, y1 = self.vertices[e["u"]]
+            x2, y2 = self.vertices[e["v"]]
+            color, width, dashed = self._edge_style_pil(e["status"])
+            if dashed:
+                self._dashed_line(draw, x1, y1, x2, y2, color, width)
+            else:
+                draw.line([(x1, y1), (x2, y2)], fill=color, width=width)
+
+        for e in self.edges:
+            x1, y1 = self.vertices[e["u"]]
+            x2, y2 = self.vertices[e["v"]]
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+            if abs(x2 - x1) > abs(y2 - y1):
+                lx, ly = mx, my - 9
+            else:
+                lx, ly = mx + 11, my
+            text = str(e["w"])
+            tw, th = self._text_size(draw, text, font_w)
+            draw.text((lx - tw / 2, ly - th / 2),
+                      text, fill=(204, 42, 42), font=font_w)
+
+        r = self.VERTEX_RADIUS
+        for idx, (x, y) in self.vertices.items():
+            draw.ellipse([(x - r, y - r), (x + r, y + r)],
+                         fill=(30, 95, 191))
+
+        ox = self.CANVAS_WIDTH + gap
+        connected = set()
+        for e in self.edges:
+            if e["status"] == "accepted":
+                connected.add(e["u"])
+                connected.add(e["v"])
+                x1, y1 = self.vertices[e["u"]]
+                x2, y2 = self.vertices[e["v"]]
+                draw.line([(x1 + ox, y1), (x2 + ox, y2)],
+                          fill=(42, 142, 63), width=3)
+
+        if self.show_mst_weights.get():
+            for e in self.edges:
+                if e["status"] != "accepted":
+                    continue
+                x1, y1 = self.vertices[e["u"]]
+                x2, y2 = self.vertices[e["v"]]
+                mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+                if abs(x2 - x1) > abs(y2 - y1):
+                    lx, ly = mx, my - 9
+                else:
+                    lx, ly = mx + 11, my
+                text = str(e["w"])
+                tw, th = self._text_size(draw, text, font_w)
+                draw.text((lx + ox - tw / 2, ly - th / 2),
+                          text, fill=(42, 142, 63), font=font_w)
+
+        for idx, (x, y) in self.vertices.items():
+            color = (42, 142, 63) if idx in connected else (204, 204, 204)
+            draw.ellipse([(x + ox - r, y - r), (x + ox + r, y + r)],
+                         fill=color)
+
+        text = f"Total MST Weight: {self.mst_weight}"
+        tw, th = self._text_size(draw, text, font_t)
+        draw.text(
+            (ox + (self.CANVAS_WIDTH - tw) / 2, img_h - th - 8),
+            text, fill=(26, 26, 26), font=font_t
+        )
+
+        img.save(filename)
+        messagebox.showinfo(
+            "Snapshot saved",
+            f"Image saved to:\n{os.path.abspath(filename)}"
+        )
+
+    def _edge_style_pil(self, status):
+        if status == "consider":
+            return (255, 140, 0), 3, False
+        if status == "accepted":
+            return (42, 142, 63), 3, False
+        if status == "rejected":
+            return (204, 42, 42), 2, True
+        return (42, 42, 42), 2, False
+
+    @staticmethod
+    def _dashed_line(draw, x1, y1, x2, y2, color, width):
+        import math
+        total = math.hypot(x2 - x1, y2 - y1)
+        if total == 0:
+            return
+        dash, gap = 8, 5
+        steps = int(total // (dash + gap)) + 1
+        dx, dy = (x2 - x1) / total, (y2 - y1) / total
+        for i in range(steps):
+            sx = x1 + dx * i * (dash + gap)
+            sy = y1 + dy * i * (dash + gap)
+            ex = sx + dx * dash
+            ey = sy + dy * dash
+            draw.line([(sx, sy), (ex, ey)], fill=color, width=width)
+
+    @staticmethod
+    def _text_size(draw, text, font):
+        if hasattr(draw, "textbbox"):
+            l, t, r, b = draw.textbbox((0, 0), text, font=font)
+            return r - l, b - t
+        return draw.textsize(text, font=font)
+
+
+def main():
+    root = tk.Tk()
+    root.geometry("1080x620")
+    KruskalGridApp(root)
+    root.mainloop()  
+
+
+if __name__ == "__main__":
+    main()
